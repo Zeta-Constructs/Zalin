@@ -8,7 +8,7 @@
 import { HTTPError } from "elysia";
 
 import { Config } from "@/libraries/config";
-import { VerifyBearer } from "@/libraries/security";
+import { VerifyBearer } from "@zalin/security";
 
 import { TunnelService } from "@/services/tunnel";
 import { TunnelsV1 } from "@/routes/route";

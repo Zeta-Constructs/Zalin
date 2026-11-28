@@ -8,7 +8,7 @@
 import Version from "@zalin/version";
 
 import { Config } from "@/libraries/config";
-import { VerifyBearer } from "@/libraries/security";
+import { VerifyBearer } from "@zalin/security";
 
 import { TunnelService } from "@/services/tunnel";
 

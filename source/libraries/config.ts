@@ -8,7 +8,7 @@
 import { randomBytes } from "crypto";
 
 import Logger from "@/libraries/logger";
-import { Sha256 } from "@/libraries/security";
+import { Sha256 } from "@zalin/security";
 
 // logger
 

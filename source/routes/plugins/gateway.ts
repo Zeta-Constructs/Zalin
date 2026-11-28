@@ -7,48 +7,36 @@
 
 import Elysia from "elysia";
 import { Config } from "@/libraries/config";
-import { GetClientIp, ParseSubdomain } from "@/libraries/security";
+
+import {
+    CacheRequestIp,
+    GetClientIp,
+    IsAuthBlocked,
+    ParseSubdomain,
+    RateWindow
+} from "@zalin/security";
+
 import { TunnelService } from "@/services/tunnel";
-
-// types
-
-interface RateBucket {
-    Count: number;
-    ResetAt: number;
-}
 
 // limits
 
-const RateLimitMax = 120;
-const RateLimitWindowMs = 10_000;
-const Buckets = new Map<string, RateBucket>();
-
-function AllowIp(Ip: string): boolean {
-    const Now = Date.now();
-    let Bucket = Buckets.get(Ip);
-
-    if (!Bucket || Now >= Bucket.ResetAt) {
-        if (Bucket) {
-            Buckets.delete(Ip);
-        } else if (Buckets.size >= 10_000) {
-            const Oldest = Buckets.keys().next().value;
-            if (Oldest !== undefined) Buckets.delete(Oldest);
-        }
-
-        Bucket = { Count: 0, ResetAt: Now + RateLimitWindowMs };
-        Buckets.set(Ip, Bucket);
-    }
-
-    Bucket.Count++;
-    return Bucket.Count <= RateLimitMax;
-}
+const TrafficLimiter = new RateWindow(120, 10_000);
 
 // plugin
 
 export const Gateway = new Elysia({ name: "zalin:gateway" })
     .onRequest(({ request, server }) => {
         const ClientIp = GetClientIp(request, server);
-        if (!AllowIp(ClientIp)) {
+        CacheRequestIp(request, ClientIp);
+
+        if (IsAuthBlocked(ClientIp)) {
+            return new Response("Too Many Auth Failures", {
+                status: 429,
+                headers: { "retry-after": "60" },
+            });
+        }
+
+        if (!TrafficLimiter.Consume(ClientIp)) {
             return new Response("Too Many Requests", { status: 429 });
         }
 

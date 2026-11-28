@@ -19,7 +19,8 @@
       "@zalin/version": ["./source/version.json"],
 
       // definitions
-      "@zalin/routes": ["./source/routes/_definitions/exports.ts"]
+      "@zalin/routes": ["./source/routes/_definitions/exports.ts"],
+      "@zalin/security": ["./source/libraries/_definitions/exports.ts"]
     },
 
     // Bundler mode

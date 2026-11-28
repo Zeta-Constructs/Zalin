@@ -1,45 +1,26 @@
 /*
 
-    security.ts
-    hashing, constant-time auth, client IP & host isolation helpers
+    security/edge/host.ts
+    Subdomain parsing & socket-anchored client IP extraction
 
 */
 
 import type { Server } from "bun";
-import { createHash, timingSafeEqual } from "crypto";
 
-// types
+// Types
 
 export type ParsedHost =
     | { Kind: "apex" }
     | { Kind: "tunnel"; Subdomain: string }
     | { Kind: "invalid" };
 
-// variables
+// Constants
 
 const LoopbackHosts = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+const SocketLoopback = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+const RequestIps = new WeakMap<Request, string>();
 
-// helpers
-
-export function Sha256(Value: string): Buffer {
-    return createHash("sha256").update(Value, "utf8").digest();
-}
-
-export function SafeEqual(A: Buffer, B: Buffer): boolean {
-    const SameLength = A.length === B.length;
-    // Compare B against itself when lengths differ so timingSafeEqual always runs
-    // Thank you Ceat!
-    const Match = timingSafeEqual(SameLength ? A : B, B);
-    return Match && SameLength;
-}
-
-export function VerifyBearer(Req: Request, ExpectedHash: Buffer): boolean {
-    const Auth = Req.headers.get("authorization");
-    if (!Auth?.startsWith("Bearer ")) return false;
-
-    const Token = Auth.slice(7).trim();
-    return SafeEqual(Sha256(Token), ExpectedHash) && Token.length > 0;
-}
+// Host & IP helpers
 
 export function ParseSubdomain(Req: Request, BaseDomain: string): ParsedHost {
     let Raw = Req.headers.get("host");
@@ -59,7 +40,8 @@ export function ParseSubdomain(Req: Request, BaseDomain: string): ParsedHost {
 
     if (!Host) return { Kind: "invalid" };
 
-    if (Host === BaseDomain || LoopbackHosts.has(Host)) {
+    // Only allow loopback aliases to act as the apex host when running locally
+    if (Host === BaseDomain || (BaseDomain === "localhost" && LoopbackHosts.has(Host))) {
         return { Kind: "apex" };
     }
 
@@ -69,7 +51,7 @@ export function ParseSubdomain(Req: Request, BaseDomain: string): ParsedHost {
     }
 
     const Sub = Host.slice(0, Host.length - Suffix.length);
-
+    // Reject empty or nested subdomains (e.g. a.b.localhost) to prevent host confusion
     if (!Sub || Sub.includes(".")) {
         return { Kind: "invalid" };
     }
@@ -81,7 +63,28 @@ export function GetClientIp(
     Req: Request,
     Srv: { requestIP: Server<unknown>["requestIP"] } | null
 ): string {
-    return Srv?.requestIP(Req)?.address ?? "unknown";
+    const Direct = Srv?.requestIP(Req)?.address;
+    // Only trust forwarding headers when the direct socket is local
+    if (Direct && SocketLoopback.has(Direct)) {
+        const CfIp = Req.headers.get("cf-connecting-ip")?.trim();
+        if (CfIp) return CfIp;
+
+        const Xff = Req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+        if (Xff) return Xff;
+    }
+
+    return Direct ?? "unknown";
 }
 
-// end
+export function CacheRequestIp(Req: Request, Ip: string): void {
+    RequestIps.set(Req, Ip);
+}
+
+export function ResolveRequestIp(
+    Req: Request,
+    Srv: { requestIP: Server<unknown>["requestIP"] } | null = null
+): string {
+    return RequestIps.get(Req) ?? GetClientIp(Req, Srv);
+}
+
+// End

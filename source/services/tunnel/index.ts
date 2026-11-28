@@ -9,7 +9,7 @@ import { randomBytes } from "crypto";
 
 import Logger from "@/libraries/logger";
 import { Config } from "@/libraries/config";
-import { SafeEqual, Sha256 } from "@/libraries/security";
+import { SafeEqual, Sha256 } from "@zalin/security";
 
 import type {
     CreatedTunnel,
@@ -38,8 +38,11 @@ const MaxBodyBytes = 10 * 1024 * 1024;
 const RequestTimeoutMs = 30_000;
 const MaxInFlightPerTunnel = 500;
 const MaxWsPerTunnel = 100;
+
+const MaxQueuedWsFrames = 64;
 const MaxTunnels = 1000;
 const IdleDisconnectMs = 60_000;
+const ValidWsProtocol = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$/;
 
 const ReservedSubdomains = new Set(["www", "api", "admin", "status", "_zalin"]);
 const HopByHopHeaders = new Set([
@@ -300,9 +303,15 @@ export abstract class TunnelService {
                 const Pending = Session.PendingWs.get(Frame.StreamID);
                 if (!Pending) return;
 
+                // Ignore malformed subprotocols so invalid characters cannot break the upgrade response
+
+                const Protocol = typeof Frame.Protocol === "string" && ValidWsProtocol.test(Frame.Protocol)
+                    ? Frame.Protocol
+                    : undefined;
+
                 Pending.Resolve({
                     Opened: true,
-                    ...(typeof Frame.Protocol === "string" && Frame.Protocol ? { Protocol: Frame.Protocol } : {}),
+                    ...(Protocol ? { Protocol } : {}),
                 });
                 return;
             }
@@ -316,6 +325,13 @@ export abstract class TunnelService {
                 const Payload = Frame.Binary ? Bytes : Bytes.toString("utf8");
 
                 if (!Entry.Socket) {
+                    // Cap pre-open queued frames so a worker cannot exhaust memory before upgrade finishes
+
+                    if (Entry.Queued.length >= MaxQueuedWsFrames) {
+                        Entry.Queued.length = 0;
+                        Entry.PendingClose = { Code: 1009, Reason: "Queue overflow" };
+                        return;
+                    }
                     Entry.Queued.push({ Binary: Frame.Binary, Data: Payload });
                     return;
                 }
@@ -335,11 +351,17 @@ export abstract class TunnelService {
 
                 const Pending = Session.PendingWs.get(Frame.StreamID);
                 if (Pending) {
+                    // Clamp invalid worker close statuses so Response() never throws RangeError
+                    const Status = Number.isInteger(Frame.Status) && Frame.Status! >= 200 && Frame.Status! <= 599
+                        ? Frame.Status!
+                        : 502;
+
                     Pending.Resolve({
                         Opened: false,
-                        Status: typeof Frame.Status === "number" ? Frame.Status : 502,
+                        Status,
                         Reason: typeof Frame.Reason === "string" ? Frame.Reason : "WebSocket rejected",
                     });
+
                     return;
                 }
 
@@ -543,17 +565,21 @@ export abstract class TunnelService {
 
         let BodyBase64: string | undefined;
         if (Req.body && Req.method !== "GET" && Req.method !== "HEAD") {
-            let Bytes: Buffer | null;
-            try {
-                Bytes = await this.ReadBodyWithLimit(Req.body, MaxBodyBytes);
-            } catch {
-                return new Response(null, { status: Req.signal.aborted ? 499 : 400 });
-            }
-            if (Bytes === null) {
-                return new Response("Payload Too Large", { status: 413 });
-            }
-            if (Bytes.byteLength > 0) {
-                BodyBase64 = Bytes.toString("base64");
+            const Read = await this.ReadBodyWithLimit(Req.body, MaxBodyBytes, RequestTimeoutMs, Req.signal);
+            switch (Read.Kind) {
+                case "too-large":
+                    return new Response("Payload Too Large", { status: 413 });
+                case "timeout":
+                    return new Response("Request Timeout", { status: 408 });
+                case "aborted":
+                    return new Response(null, { status: 499 });
+                case "error":
+                    return new Response("Bad Request", { status: 400 });
+                case "ok":
+                    if (Read.Body.byteLength > 0) {
+                        BodyBase64 = Read.Body.toString("base64");
+                    }
+                    break;
             }
         }
 
@@ -667,26 +693,52 @@ export abstract class TunnelService {
         }
     }
 
-    private static async ReadBodyWithLimit(Stream: ReadableStream<Uint8Array>, Limit: number): Promise<Buffer | null> {
+    private static async ReadBodyWithLimit(
+        Stream: ReadableStream<Uint8Array>,
+        Limit: number,
+        TimeoutMs: number,
+        Signal: AbortSignal
+    ): Promise<
+        | { Kind: "ok"; Body: Buffer }
+        | { Kind: "too-large" }
+        | { Kind: "timeout" }
+        | { Kind: "aborted" }
+        | { Kind: "error" }
+    > {
         const Reader = Stream.getReader();
         const Chunks: Buffer[] = [];
         let Total = 0;
+        let TimedOut = false;
+
+        // Cap slow-body upload duration so clients cannot stall worker slots
+
+        const Timer = setTimeout(() => {
+            TimedOut = true;
+            void Reader.cancel().catch(() => {});
+        }, TimeoutMs);
 
         try {
             while (true) {
                 const { value, done } = await Reader.read();
+                if (TimedOut) return { Kind: "timeout" };
+                if (Signal.aborted) return { Kind: "aborted" };
                 if (done) break;
                 if (!value) continue;
 
                 Total += value.byteLength;
                 if (Total > Limit) {
                     await Reader.cancel().catch(() => {});
-                    return null;
+                    return { Kind: "too-large" };
                 }
                 Chunks.push(Buffer.from(value));
             }
-            return Total > 0 ? Buffer.concat(Chunks, Total) : Buffer.alloc(0);
+            return { Kind: "ok", Body: Total > 0 ? Buffer.concat(Chunks, Total) : Buffer.alloc(0) };
+        } catch {
+            if (TimedOut) return { Kind: "timeout" };
+            if (Signal.aborted) return { Kind: "aborted" };
+            return { Kind: "error" };
         } finally {
+            clearTimeout(Timer);
             Reader.releaseLock();
         }
     }
